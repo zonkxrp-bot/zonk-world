@@ -186,7 +186,8 @@ footer strong{display:block;color:var(--yellow);font-size:1.2rem;margin-bottom:8
 <script>
 
 const XRPL_RPC='https://xrplcluster.com/';
-const ZONK_ESCROW_ACCOUNT='rAtLSCDchvn6ajHyLAYybe7kN9iqKpWy9';
+const ZONK_DEV_WALLET='rUJ2i1U9vG7Y74PnEGEiPjmVUNuNjwVRxt';
+const ZONK_LOCKING_WALLET='rAtLSCDchvn6ajHyLAYybe7kN9iqKpWy9';
 const ZONK_ISSUER='r68mfG1vqS4dNGowzsUq7iLJZC6W65BEJ';
 const ZONK_CURRENCY='5A4F4E4B00000000000000000000000000000000';
 const ZONK_SUPPLY=1000000000;
@@ -209,36 +210,46 @@ async function xrplRequest(command, params){
  if(result.status==='error'||result.error)throw new Error(result.error_message||result.error||'XRPL request failed');
  return result;
 }
+async function getAccountEscrows(account){
+ let marker=null,objects=[],pages=0;
+ do{
+  const params={account,ledger_index:'validated',limit:400};
+  if(marker)params.marker=marker;
+  const result=await xrplRequest('account_objects',params);
+  if(result.validated===false)throw new Error('The ledger response is not validated yet.');
+  objects=objects.concat(result.account_objects||[]);
+  marker=result.marker||null;
+  pages++;
+  if(pages>20)throw new Error('Too many ledger pages for '+account+'.');
+ }while(marker);
+ return objects.filter(e=>e.LedgerEntryType==='Escrow');
+}
 async function loadZonkVault(){
  const status=document.getElementById('vault-status');
  try{
-  let marker=null,escrows=[],pages=0;
-  do{
-   // Fetch the complete owner directory, then filter locally.
-    // Some XRPL servers can return sparse/empty pages when type='escrow' is used.
-    const params={account:ZONK_ESCROW_ACCOUNT,ledger_index:'validated',limit:400};
-   if(marker)params.marker=marker;
-   const result=await xrplRequest('account_objects',params);
-   if(result.validated===false)throw new Error('The ledger response is not validated yet.');
-   escrows=escrows.concat(result.account_objects||[]);marker=result.marker||null;pages++;
-   if(pages>20)throw new Error('Too many ledger pages. Please try again later.');
-  }while(marker);
-  const allEscrows=escrows.filter(e=>e.LedgerEntryType==='Escrow');
+  // Check both known wallets. Deduplicate ledger objects in case a provider returns overlap.
+  const [devEscrows,lockingEscrows]=await Promise.all([
+   getAccountEscrows(ZONK_DEV_WALLET),
+   getAccountEscrows(ZONK_LOCKING_WALLET)
+  ]);
+  const byIndex=new Map();
+  [...devEscrows,...lockingEscrows].forEach(e=>byIndex.set(e.LedgerIndex||e.index||JSON.stringify([e.Account,e.Destination,e.Amount,e.FinishAfter]),e));
+  const allEscrows=[...byIndex.values()];
   const zonkEscrows=allEscrows.filter(e=>{
    const amount=e.Amount;
    if(!amount || typeof amount!=='object' || !amount.issuer || !amount.currency)return false;
-   return amount.issuer===ZONK_ISSUER &&
-          normalizeCurrency(amount.currency)===normalizeCurrency(ZONK_CURRENCY);
+   return amount.issuer===ZONK_ISSUER && normalizeCurrency(amount.currency)===normalizeCurrency(ZONK_CURRENCY);
   });
   const total=zonkEscrows.reduce((sum,e)=>sum+Number(e.Amount.value||0),0);
-  const wallets=new Set();zonkEscrows.forEach(e=>{if(e.Account)wallets.add(e.Account);if(e.Destination)wallets.add(e.Destination)});
+  const wallets=new Set();
+  zonkEscrows.forEach(e=>{if(e.Account)wallets.add(e.Account);if(e.Destination)wallets.add(e.Destination)});
   document.getElementById('vault-total').textContent=formatZonk(total);
   document.getElementById('vault-percent').textContent=(total/ZONK_SUPPLY*100).toFixed(2)+'%';
   document.getElementById('vault-count').textContent=String(zonkEscrows.length);
   document.getElementById('vault-wallets').textContent=String(wallets.size);
-  status.innerHTML='<strong>Live data loaded from the validated XRP Ledger.</strong><br>Only escrow objects matching the ZONK currency and official issuer are counted.';
+  status.innerHTML='<strong>Live data loaded from the validated XRP Ledger.</strong><br>Checked both the Dev Wallet and the Locking Wallet. Only unique escrow objects matching the official ZONK issuer and currency are counted.';
   const list=document.getElementById('vault-list');
-  if(!zonkEscrows.length){list.innerHTML='<div class="notice">No matching ZONK token escrows were found. Ledger objects checked: '+escrows.length+'. Escrow objects found: '+allEscrows.length+'. Check the wallet, issuer and currency against the XRPL records.</div>';}
+  if(!zonkEscrows.length){list.innerHTML='<div class="notice">No matching ZONK token escrows were found in either configured wallet. Ledger escrow objects checked: '+allEscrows.length+'. Dev wallet escrows: '+devEscrows.length+'. Locking wallet escrows: '+lockingEscrows.length+'. This does not prove that no ZONK escrows exist elsewhere on the ledger.</div>';}
   else{
    zonkEscrows.sort((a,b)=>(a.FinishAfter||Number.MAX_SAFE_INTEGER)-(b.FinishAfter||Number.MAX_SAFE_INTEGER));
    list.innerHTML=zonkEscrows.map((e,i)=>{
