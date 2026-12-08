@@ -45,7 +45,8 @@ h2.section-title{font-size:clamp(2rem,5vw,3.5rem);line-height:1;margin:12px 0 22
 .quote{font-size:clamp(1.4rem,4vw,2.3rem);font-weight:1000;line-height:1.2;color:#fff;border-left:5px solid var(--yellow);padding:8px 0 8px 20px;margin:30px 0}
 .pills{display:flex;gap:10px;flex-wrap:wrap;margin-top:22px}
 .pill{border:1px solid #5b3765;border-radius:999px;padding:9px 13px;color:#eee;font-size:.82rem;font-weight:800}
-.vault-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:26px 0}
+.vault-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:26px 0}
+.vault-list{display:grid;gap:12px;margin-top:20px}.escrow-row{background:#130d19;border:1px solid #493052;border-radius:12px;padding:17px;text-align:left}.escrow-row strong{color:var(--yellow)}.escrow-row p{margin:8px 0;color:var(--muted);font-size:.9rem;line-height:1.5}.escrow-row a{color:var(--pink);font-weight:800;text-decoration:none}.vault-meta{color:#9d91a5;font-size:.75rem;margin-top:14px}.vault-loading{color:#d9cfdf}.vault-error{color:#ff9c9c}
 .vault-stat{background:#130d19;border:1px solid #493052;border-radius:12px;padding:20px}
 .vault-stat strong{display:block;color:var(--yellow);font-size:1.6rem;margin-bottom:8px}
 .vault-stat span{color:#c9c2d0;font-size:.85rem}
@@ -126,13 +127,16 @@ footer strong{display:block;color:var(--yellow);font-size:1.2rem;margin-bottom:8
  <section id="vault">
   <div class="section-kicker">CHAPTER 02 / TRANSPARENCY</div>
   <h2 class="section-title">THE ZONK VAULT 🔐</h2>
-  <p class="lead">Trust should be verifiable. The Vault will document ZONK escrow commitments with direct links to the XRP Ledger, so anyone can check the records independently.</p>
+  <p class="lead">Trust should be verifiable. Live escrow objects are read from the validated XRP Ledger and filtered for the official ZONK issuer.</p>
   <div class="vault-grid">
-   <div class="vault-stat"><strong>XRPL</strong><span>Network</span></div>
-   <div class="vault-stat"><strong>PUBLIC</strong><span>Ledger verification</span></div>
-   <div class="vault-stat"><strong>IN PROGRESS</strong><span>Vault data integration</span></div>
+   <div class="vault-stat"><strong id="vault-total">Loading…</strong><span>Total ZONK locked</span></div>
+   <div class="vault-stat"><strong id="vault-percent">Loading…</strong><span>Of 1 billion total supply</span></div>
+   <div class="vault-stat"><strong id="vault-count">Loading…</strong><span>Active ZONK escrows</span></div>
+   <div class="vault-stat"><strong id="vault-wallets">Loading…</strong><span>Wallets involved</span></div>
   </div>
-  <div class="notice"><strong>Vault data is being prepared.</strong><br>No live locked-supply percentage, wallet count or unlock date is displayed here until it has been checked against the XRPL ledger. Verified figures and transaction links will be added in a future update.</div>
+  <div class="notice" id="vault-status"><strong>Connecting to the XRP Ledger…</strong><br>Reading validated escrow records for the ZONK escrow account.</div>
+  <div class="vault-list" id="vault-list"></div>
+  <div class="vault-meta" id="vault-updated">Live data source: XRPL Mainnet · Validated ledger</div>
  </section>
 
  <section id="cinema">
@@ -180,6 +184,79 @@ footer strong{display:block;color:var(--yellow);font-size:1.2rem;margin-bottom:8
 </main>
 <footer><strong>LONG LIVE THE KING. 👑</strong>IT'S ZONK'S WORLD. WE'RE JUST LIVING IN IT.<br><br> $ZONK · XRP LEDGER</footer>
 <script>
+
+const XRPL_RPC='https://xrplcluster.com/';
+const ZONK_ESCROW_ACCOUNT='rAtLSCDchvn6ajHyLAYybe7kN9iqKpWy9';
+const ZONK_ISSUER='r68mfG1vqS4dNGowzsUq7iLJZC6W65BEJ';
+const ZONK_CURRENCY='5A4F4E4B00000000000000000000000000000000';
+const ZONK_SUPPLY=1000000000;
+function normalizeCurrency(code){
+ if(!code)return '';
+ if(code.toUpperCase()==='ZONK')return 'ZONK';
+ if(/^[0-9A-F]{40}$/.test(code.toUpperCase())){
+  let out='';for(let i=0;i<40;i+=2){const n=parseInt(code.slice(i,i+2),16);if(!n)break;out+=String.fromCharCode(n)}return out.toUpperCase();
+ }
+ return code.toUpperCase();
+}
+function formatZonk(n){return Number(n).toLocaleString('en-US',{maximumFractionDigits:4})+' ZONK'}
+function rippleDate(seconds){return new Date((seconds+946684800)*1000)}
+function formatDate(seconds){return rippleDate(seconds).toLocaleString('en-GB',{day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',timeZone:'UTC'})+' UTC'}
+async function xrplRequest(command, params){
+ const response=await fetch(XRPL_RPC,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({method:command,params:[params]})});
+ if(!response.ok)throw new Error('XRPL server returned HTTP '+response.status);
+ const data=await response.json();
+ const result=data.result||data;
+ if(result.status==='error'||result.error)throw new Error(result.error_message||result.error||'XRPL request failed');
+ return result;
+}
+async function loadZonkVault(){
+ const status=document.getElementById('vault-status');
+ try{
+  let marker=null,escrows=[],pages=0;
+  do{
+   // Fetch the complete owner directory, then filter locally.
+    // Some XRPL servers can return sparse/empty pages when type='escrow' is used.
+    const params={account:ZONK_ESCROW_ACCOUNT,ledger_index:'validated',limit:400};
+   if(marker)params.marker=marker;
+   const result=await xrplRequest('account_objects',params);
+   if(result.validated===false)throw new Error('The ledger response is not validated yet.');
+   escrows=escrows.concat(result.account_objects||[]);marker=result.marker||null;pages++;
+   if(pages>20)throw new Error('Too many ledger pages. Please try again later.');
+  }while(marker);
+  const allEscrows=escrows.filter(e=>e.LedgerEntryType==='Escrow');
+  const zonkEscrows=allEscrows.filter(e=>{
+   const amount=e.Amount;
+   if(!amount || typeof amount!=='object' || !amount.issuer || !amount.currency)return false;
+   return amount.issuer===ZONK_ISSUER &&
+          normalizeCurrency(amount.currency)===normalizeCurrency(ZONK_CURRENCY);
+  });
+  const total=zonkEscrows.reduce((sum,e)=>sum+Number(e.Amount.value||0),0);
+  const wallets=new Set();zonkEscrows.forEach(e=>{if(e.Account)wallets.add(e.Account);if(e.Destination)wallets.add(e.Destination)});
+  document.getElementById('vault-total').textContent=formatZonk(total);
+  document.getElementById('vault-percent').textContent=(total/ZONK_SUPPLY*100).toFixed(2)+'%';
+  document.getElementById('vault-count').textContent=String(zonkEscrows.length);
+  document.getElementById('vault-wallets').textContent=String(wallets.size);
+  status.innerHTML='<strong>Live data loaded from the validated XRP Ledger.</strong><br>Only escrow objects matching the ZONK currency and official issuer are counted.';
+  const list=document.getElementById('vault-list');
+  if(!zonkEscrows.length){list.innerHTML='<div class="notice">No matching ZONK token escrows were found. Ledger objects checked: '+escrows.length+'. Escrow objects found: '+allEscrows.length+'. Check the wallet, issuer and currency against the XRPL records.</div>';}
+  else{
+   zonkEscrows.sort((a,b)=>(a.FinishAfter||Number.MAX_SAFE_INTEGER)-(b.FinishAfter||Number.MAX_SAFE_INTEGER));
+   list.innerHTML=zonkEscrows.map((e,i)=>{
+    const unlock=e.FinishAfter?formatDate(e.FinishAfter):'No FinishAfter date recorded';
+    const tx=e.PreviousTxnID||'';
+    return '<article class="escrow-row"><strong>ESCROW '+(i+1)+' · '+formatZonk(Number(e.Amount.value||0))+'</strong><p>From: '+(e.Account||'Unknown')+'<br>To: '+(e.Destination||'Unknown')+'<br>Unlock: '+unlock+'</p>'+(tx?'<a href="https://xrpscan.com/tx/'+encodeURIComponent(tx)+'" target="_blank" rel="noopener">VERIFY TRANSACTION ↗</a>':'')+'</article>';
+   }).join('');
+  }
+  document.getElementById('vault-updated').textContent='Last updated: '+new Date().toLocaleString()+' · Data source: XRPL Mainnet';
+ }catch(error){
+  status.innerHTML='<strong>Live data temporarily unavailable.</strong><br>'+String(error.message||error)+' The Vault will retry automatically.';
+  status.classList.add('vault-error');
+  ['vault-total','vault-percent','vault-count','vault-wallets'].forEach(id=>document.getElementById(id).textContent='Unavailable');
+ }
+}
+loadZonkVault();
+setInterval(loadZonkVault,60000);
+
 function copyAddress(){
  const address=document.getElementById('contract').textContent;
  if(navigator.clipboard && window.isSecureContext){
