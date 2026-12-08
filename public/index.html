@@ -127,14 +127,14 @@ footer strong{display:block;color:var(--yellow);font-size:1.2rem;margin-bottom:8
  <section id="vault">
   <div class="section-kicker">CHAPTER 02 / TRANSPARENCY</div>
   <h2 class="section-title">THE ZONK VAULT 🔐</h2>
-  <p class="lead">Trust should be verifiable. Live escrow objects are read from the validated XRP Ledger and filtered for the official ZONK issuer.</p>
+  <p class="lead">A live view of the ZONK balance held by the official Locking Wallet, read from the validated XRP Ledger.</p>
   <div class="vault-grid">
-   <div class="vault-stat"><strong id="vault-total">Loading…</strong><span>Total ZONK locked</span></div>
+   <div class="vault-stat"><strong id="vault-total">Loading…</strong><span>ZONK held by Locking Wallet</span></div>
    <div class="vault-stat"><strong id="vault-percent">Loading…</strong><span>Of 1 billion total supply</span></div>
-   <div class="vault-stat"><strong id="vault-count">Loading…</strong><span>Active ZONK escrows</span></div>
-   <div class="vault-stat"><strong id="vault-wallets">Loading…</strong><span>Wallets involved</span></div>
+   <div class="vault-stat"><strong id="vault-count">Loading…</strong><span>Locking wallet ZONK balance</span></div>
+   <div class="vault-stat"><strong id="vault-wallets">Loading…</strong><span>Wallet checked</span></div>
   </div>
-  <div class="notice" id="vault-status"><strong>Connecting to the XRP Ledger…</strong><br>Reading validated escrow records for the ZONK escrow account.</div>
+  <div class="notice" id="vault-status"><strong>Connecting to the XRP Ledger…</strong><br>Reading the validated ZONK trust-line balance of the Locking Wallet.</div>
   <div class="vault-list" id="vault-list"></div>
   <div class="vault-meta" id="vault-updated">Live data source: XRPL Mainnet · Validated ledger</div>
  </section>
@@ -186,7 +186,6 @@ footer strong{display:block;color:var(--yellow);font-size:1.2rem;margin-bottom:8
 <script>
 
 const XRPL_RPC='https://xrplcluster.com/';
-const ZONK_DEV_WALLET='rUJ2i1U9vG7Y74PnEGEiPjmVUNuNjwVRxt';
 const ZONK_LOCKING_WALLET='rAtLSCDchvn6ajHyLAYybe7kN9iqKpWy9';
 const ZONK_ISSUER='r68mfG1vqS4dNGowzsUq7iLJZC6W65BEJ';
 const ZONK_CURRENCY='5A4F4E4B00000000000000000000000000000000';
@@ -200,8 +199,6 @@ function normalizeCurrency(code){
  return code.toUpperCase();
 }
 function formatZonk(n){return Number(n).toLocaleString('en-US',{maximumFractionDigits:4})+' ZONK'}
-function rippleDate(seconds){return new Date((seconds+946684800)*1000)}
-function formatDate(seconds){return rippleDate(seconds).toLocaleString('en-GB',{day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',timeZone:'UTC'})+' UTC'}
 async function xrplRequest(command, params){
  const response=await fetch(XRPL_RPC,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({method:command,params:[params]})});
  if(!response.ok)throw new Error('XRPL server returned HTTP '+response.status);
@@ -210,55 +207,40 @@ async function xrplRequest(command, params){
  if(result.status==='error'||result.error)throw new Error(result.error_message||result.error||'XRPL request failed');
  return result;
 }
-async function getAccountEscrows(account){
- let marker=null,objects=[],pages=0;
+async function getZonkBalance(){
+ let marker=null,lines=[],pages=0;
  do{
-  const params={account,ledger_index:'validated',limit:400};
+  const params={account:ZONK_LOCKING_WALLET,peer:ZONK_ISSUER,ledger_index:'validated',limit:400};
   if(marker)params.marker=marker;
-  const result=await xrplRequest('account_objects',params);
+  const result=await xrplRequest('account_lines',params);
   if(result.validated===false)throw new Error('The ledger response is not validated yet.');
-  objects=objects.concat(result.account_objects||[]);
+  lines=lines.concat(result.lines||[]);
   marker=result.marker||null;
   pages++;
-  if(pages>20)throw new Error('Too many ledger pages for '+account+'.');
+  if(pages>20)throw new Error('Too many trust-line pages.');
  }while(marker);
- return objects.filter(e=>e.LedgerEntryType==='Escrow');
+ const zonkLines=lines.filter(line=>line.account===ZONK_ISSUER && normalizeCurrency(line.currency)===normalizeCurrency(ZONK_CURRENCY));
+ // account_lines.balance is expressed from the queried account's perspective.
+ const balance=zonkLines.reduce((sum,line)=>sum+Number(line.balance||0),0);
+ return {balance,lines:zonkLines};
 }
 async function loadZonkVault(){
  const status=document.getElementById('vault-status');
  try{
-  // Check both known wallets. Deduplicate ledger objects in case a provider returns overlap.
-  const [devEscrows,lockingEscrows]=await Promise.all([
-   getAccountEscrows(ZONK_DEV_WALLET),
-   getAccountEscrows(ZONK_LOCKING_WALLET)
-  ]);
-  const byIndex=new Map();
-  [...devEscrows,...lockingEscrows].forEach(e=>byIndex.set(e.LedgerIndex||e.index||JSON.stringify([e.Account,e.Destination,e.Amount,e.FinishAfter]),e));
-  const allEscrows=[...byIndex.values()];
-  const zonkEscrows=allEscrows.filter(e=>{
-   const amount=e.Amount;
-   if(!amount || typeof amount!=='object' || !amount.issuer || !amount.currency)return false;
-   return amount.issuer===ZONK_ISSUER && normalizeCurrency(amount.currency)===normalizeCurrency(ZONK_CURRENCY);
-  });
-  const total=zonkEscrows.reduce((sum,e)=>sum+Number(e.Amount.value||0),0);
-  const wallets=new Set();
-  zonkEscrows.forEach(e=>{if(e.Account)wallets.add(e.Account);if(e.Destination)wallets.add(e.Destination)});
-  document.getElementById('vault-total').textContent=formatZonk(total);
-  document.getElementById('vault-percent').textContent=(total/ZONK_SUPPLY*100).toFixed(2)+'%';
-  document.getElementById('vault-count').textContent=String(zonkEscrows.length);
-  document.getElementById('vault-wallets').textContent=String(wallets.size);
-  status.innerHTML='<strong>Live data loaded from the validated XRP Ledger.</strong><br>Checked both the Dev Wallet and the Locking Wallet. Only unique escrow objects matching the official ZONK issuer and currency are counted.';
+  const {balance,lines}=await getZonkBalance();
+  const held=Math.max(0,balance);
+  document.getElementById('vault-total').textContent=formatZonk(held);
+  document.getElementById('vault-percent').textContent=(held/ZONK_SUPPLY*100).toFixed(2)+'%';
+  document.getElementById('vault-count').textContent=formatZonk(held);
+  document.getElementById('vault-wallets').textContent='1';
+  status.innerHTML='<strong>Live balance loaded from the validated XRP Ledger.</strong><br>Source: the ZONK trust line held by the designated Locking Wallet. This is the wallet balance, not a count of individual Escrow ledger objects.';
   const list=document.getElementById('vault-list');
-  if(!zonkEscrows.length){list.innerHTML='<div class="notice">No matching ZONK token escrows were found in either configured wallet. Ledger escrow objects checked: '+allEscrows.length+'. Dev wallet escrows: '+devEscrows.length+'. Locking wallet escrows: '+lockingEscrows.length+'. This does not prove that no ZONK escrows exist elsewhere on the ledger.</div>';}
-  else{
-   zonkEscrows.sort((a,b)=>(a.FinishAfter||Number.MAX_SAFE_INTEGER)-(b.FinishAfter||Number.MAX_SAFE_INTEGER));
-   list.innerHTML=zonkEscrows.map((e,i)=>{
-    const unlock=e.FinishAfter?formatDate(e.FinishAfter):'No FinishAfter date recorded';
-    const tx=e.PreviousTxnID||'';
-    return '<article class="escrow-row"><strong>ESCROW '+(i+1)+' · '+formatZonk(Number(e.Amount.value||0))+'</strong><p>From: '+(e.Account||'Unknown')+'<br>To: '+(e.Destination||'Unknown')+'<br>Unlock: '+unlock+'</p>'+(tx?'<a href="https://xrpscan.com/tx/'+encodeURIComponent(tx)+'" target="_blank" rel="noopener">VERIFY TRANSACTION ↗</a>':'')+'</article>';
-   }).join('');
+  if(!lines.length){
+   list.innerHTML='<div class="notice">No trust line matching the official ZONK issuer and currency was returned for the Locking Wallet. This may mean the wallet has no ZONK trust line, or the ledger/provider response needs checking.</div>';
+  }else{
+   list.innerHTML='<article class="escrow-row"><strong>LOCKING WALLET HOLDINGS · '+formatZonk(held)+'</strong><p>Wallet: '+ZONK_LOCKING_WALLET+'<br>Issuer: '+ZONK_ISSUER+'<br>Trust lines matched: '+lines.length+'</p><a href="https://xrpscan.com/account/'+encodeURIComponent(ZONK_LOCKING_WALLET)+'" target="_blank" rel="noopener">VERIFY WALLET ↗</a></article>';
   }
-  document.getElementById('vault-updated').textContent='Last updated: '+new Date().toLocaleString()+' · Data source: XRPL Mainnet';
+  document.getElementById('vault-updated').textContent='Last updated: '+new Date().toLocaleString()+' · Data source: XRPL Mainnet · Validated ledger';
  }catch(error){
   status.innerHTML='<strong>Live data temporarily unavailable.</strong><br>'+String(error.message||error)+' The Vault will retry automatically.';
   status.classList.add('vault-error');
